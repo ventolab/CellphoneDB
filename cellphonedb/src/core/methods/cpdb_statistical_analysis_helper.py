@@ -1,15 +1,41 @@
-from typing import Tuple
-import warnings
+from typing import Tuple, Optional
 from functools import partial
 from multiprocessing.pool import Pool
 import pandas as pd
 import numpy as np
-import numpy_groupies as npg
+from scipy import sparse
 from cellphonedb.src.core.core_logger import core_logger
 from cellphonedb.src.core.models.complex import complex_helper
 from tqdm.std import tqdm
 
-warnings.simplefilter("ignore", UserWarning)
+
+def _aggregate_cluster_means(codes: np.ndarray, values: np.ndarray, n_clusters: int) -> np.ndarray:
+    """Compute per-cluster mean along axis=1 (genes x cells -> genes x clusters) via sparse SpMM."""
+    n_cells = len(codes)
+    counts_per_cluster = np.bincount(codes, minlength=n_clusters).astype(np.float32)
+    inv_counts = np.divide(1.0, counts_per_cluster, out=np.zeros_like(counts_per_cluster), where=counts_per_cluster > 0)
+    M = sparse.csr_matrix(
+        (inv_counts[codes], (np.arange(n_cells, dtype=np.int32), codes)),
+        shape=(n_cells, n_clusters),
+        dtype=np.float32,
+    )
+    return np.asarray(values @ M, dtype=np.float32)
+
+
+def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
+    """Compute Benjamini-Hochberg FDR-adjusted q-values for a 1D array of p-values."""
+    n = len(pvals)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    order = np.argsort(pvals, kind='mergesort')
+    ranked_p = pvals[order].astype(np.float64)
+    ranks = np.arange(1, n + 1, dtype=np.float64)
+    q_ranked = ranked_p * (n / ranks)
+    q_ranked = np.minimum.accumulate(q_ranked[::-1])[::-1]
+    q_ranked = np.clip(q_ranked, 0.0, 1.0)
+    qvals = np.empty(n, dtype=np.float64)
+    qvals[order] = q_ranked
+    return qvals
 
 
 def get_significant_means(real_mean_analysis: pd.DataFrame,
@@ -78,23 +104,16 @@ def get_significant_means(real_mean_analysis: pd.DataFrame,
                         columns=real_mean_analysis.columns)
 
 
-def shuffle_meta(meta: pd.DataFrame) -> pd.DataFrame:
+def shuffle_meta(meta: pd.DataFrame, rng: Optional[np.random.Generator] = None) -> pd.DataFrame:
     """
-    Permutates the meta values aleatory generating a new meta file
-
-    Parameters
-    ----------
-    meta: pd.DataFrame
-        Meta data
-
-    Returns
-    -------
-    pd.DataFrame
-        A shuffled copy of the input values.
+    Permutes the cell_type labels randomly using an explicit numpy Generator when provided.
     """
     meta_copy = meta.copy()
-    np.random.shuffle(meta_copy['cell_type'].values)
-
+    if rng is None:
+        rng = np.random.default_rng()
+    vals = meta_copy['cell_type'].to_numpy(copy=True)
+    rng.shuffle(vals)
+    meta_copy['cell_type'] = vals
     return meta_copy
 
 
@@ -133,16 +152,18 @@ def build_clusters(meta: pd.DataFrame,
 
     meta[CELL_TYPE] = meta[CELL_TYPE].astype('category')
     cluster_names = meta[CELL_TYPE].cat.categories
-    codes = meta[CELL_TYPE].cat.codes
+    codes = meta[CELL_TYPE].cat.codes.to_numpy(dtype=np.int32)
+    n_clusters = len(cluster_names)
+    counts_vals = np.asarray(counts.values, dtype=np.float32)
 
     cluster_means = pd.DataFrame(
-        npg.aggregate(codes, counts.values, func='mean', axis=1),
+        _aggregate_cluster_means(codes, counts_vals, n_clusters),
         index=counts.index,
         columns=cluster_names.to_list()
     )
     if not skip_percent:
         cluster_pcts = pd.DataFrame(
-            npg.aggregate(meta[CELL_TYPE].cat.codes, (counts > 0).astype(int).values, func='mean', axis=1),
+            _aggregate_cluster_means(codes, (counts_vals > 0).astype(np.float32), n_clusters),
             index=counts.index,
             columns=cluster_names.to_list()
         )
@@ -189,8 +210,8 @@ def filter_empty_cluster_counts(counts: pd.DataFrame) -> pd.DataFrame:
     if counts.empty:
         return counts
 
-    filtered_counts = counts[counts.apply(lambda row: row.sum() > 0, axis=1)]
-    return filtered_counts
+    row_sums = np.asarray(counts.values).sum(axis=1)
+    return counts.loc[row_sums > 0]
 
 
 def mean_pvalue_result_build(real_mean_analysis: pd.DataFrame, result_percent: pd.DataFrame,
@@ -457,6 +478,71 @@ def percent_analysis(clusters: dict,
     return result
 
 
+def _prepare_permutation_arrays(meta: pd.DataFrame,
+                                counts: pd.DataFrame,
+                                interactions: pd.DataFrame,
+                                cluster_combinations: np.ndarray,
+                                complex_to_protein_ids: dict,
+                                real_mean_analysis: pd.DataFrame) -> dict:
+    """Precompute pure-NumPy index mappings once so permutation iterations avoid pandas overhead."""
+    cat = meta['cell_type'].astype('category')
+    cluster_names = list(cat.cat.categories)
+    ct_to_col = {name: i for i, name in enumerate(cluster_names)}
+    codes = cat.cat.codes.to_numpy(dtype=np.int32)
+    n_clusters = len(cluster_names)
+
+    counts_arr = np.asarray(counts.values, dtype=np.float32)
+    n_simple = counts_arr.shape[0]
+    row_lookup = {mid: idx for idx, mid in enumerate(counts.index)}
+
+    complex_ids = list(complex_to_protein_ids.keys())
+    complex_row_specs = []
+    for offset, cid in enumerate(complex_ids):
+        row_lookup[cid] = n_simple + offset
+        complex_row_specs.append(np.asarray(complex_to_protein_ids[cid], dtype=np.int32))
+
+    gene1_idx = np.asarray([row_lookup[mid] for mid in interactions['multidata_1_id'].values], dtype=np.int32)
+    gene2_idx = np.asarray([row_lookup[mid] for mid in interactions['multidata_2_id'].values], dtype=np.int32)
+    c1_idx = np.asarray([ct_to_col[c] for c in cluster_combinations[:, 0]], dtype=np.int32)
+    c2_idx = np.asarray([ct_to_col[c] for c in cluster_combinations[:, 1]], dtype=np.int32)
+
+    return {
+        'counts_arr': counts_arr,
+        'codes': codes,
+        'n_clusters': n_clusters,
+        'complex_row_specs': complex_row_specs,
+        'gene1_idx': gene1_idx,
+        'gene2_idx': gene2_idx,
+        'c1_idx': c1_idx,
+        'c2_idx': c2_idx,
+        'real_mean_vals': np.asarray(real_mean_analysis.values, dtype=np.float32),
+    }
+
+
+def _statistical_analysis_fast(perm_ctx: dict, master_seed: int, iteration_number: int) -> np.ndarray:
+    """Run one independent permutation using per-iteration SeedSequence and pure NumPy arrays."""
+    rng = np.random.default_rng(np.random.SeedSequence([master_seed, int(iteration_number)]))
+    shuffled_codes = rng.permutation(perm_ctx['codes'])
+    simple_means = _aggregate_cluster_means(shuffled_codes, perm_ctx['counts_arr'], perm_ctx['n_clusters'])
+
+    complex_row_specs = perm_ctx['complex_row_specs']
+    if complex_row_specs:
+        n_simple, n_clusters = simple_means.shape
+        all_means = np.empty((n_simple + len(complex_row_specs), n_clusters), dtype=np.float32)
+        all_means[:n_simple] = simple_means
+        for idx, prot_rows in enumerate(complex_row_specs):
+            all_means[n_simple + idx] = simple_means[prot_rows].min(axis=0)
+    else:
+        all_means = simple_means
+
+    x = all_means[perm_ctx['gene1_idx'][:, None], perm_ctx['c1_idx'][None, :]]
+    y = all_means[perm_ctx['gene2_idx'][:, None], perm_ctx['c2_idx'][None, :]]
+    shuffled_means = ((x > 0) & (y > 0)) * (x + y) * np.float32(0.5)
+
+    # Use '>=' (as high as or higher than observed) so constant/tied values yield p = 1.0, not 0.0.
+    return np.packbits(shuffled_means >= perm_ctx['real_mean_vals'], axis=None)
+
+
 def shuffled_analysis(iterations: int,
                       meta: pd.DataFrame,
                       counts: pd.DataFrame,
@@ -465,42 +551,30 @@ def shuffled_analysis(iterations: int,
                       complex_to_protein_ids: dict,
                       real_mean_analysis: pd.DataFrame,
                       threads: int,
-                      separator: str) -> list:
+                      separator: str,
+                      debug_seed: int = -1) -> list:
     """
-    Shuffles meta and calculates the means for each and saves it in a list.
+    Shuffles meta labels and evaluates empirical null means across iterations.
 
-    If threads > 1, runs it in a multiple threads to run it faster
+    Each iteration derives an independent RNG stream from ``SeedSequence([master_seed, iter])``
+    so forked multiprocessing workers never duplicate permutations and results are identical
+    regardless of ``threads``.
     """
+    master_seed = int(debug_seed) if (debug_seed is not None and debug_seed >= 0) else int(np.random.SeedSequence().entropy)
+    perm_ctx = _prepare_permutation_arrays(
+        meta, counts, interactions, cluster_combinations, complex_to_protein_ids, real_mean_analysis
+    )
     results = []
     if threads == 1:
-        # NB. At the time of writing, our parallelisation method does not work when Python is called
-        # via Reticulate from R Studio on Windows. The only option then is to run with threads set to 1.
-        # See: https://github.com/ventolab/CellphoneDB/issues/102
-        progress_step = round(iterations / 100, 0)
+        progress_step = max(1, int(round(iterations / 100)))
         for i in range(iterations):
-            result = _statistical_analysis(cluster_combinations,
-                                           counts,
-                                           interactions,
-                                           meta,
-                                           complex_to_protein_ids,
-                                           separator,
-                                           real_mean_analysis,
-                                           i)
-
+            result = _statistical_analysis_fast(perm_ctx, master_seed, i)
             if i % progress_step == 0:
-                # Poor man's progress reporting
-                print("{}%".format(round(i / progress_step, 0)), end=' ')
+                print("{}%".format(int(round(100 * i / max(1, iterations)))), end=' ')
             results.append(result)
     else:
         with Pool(processes=threads) as pool:
-            statistical_analysis_thread = partial(_statistical_analysis,
-                                                  cluster_combinations,
-                                                  counts,
-                                                  interactions,
-                                                  meta,
-                                                  complex_to_protein_ids,
-                                                  separator,
-                                                  real_mean_analysis)
+            statistical_analysis_thread = partial(_statistical_analysis_fast, perm_ctx, master_seed)
             for result in tqdm(pool.imap(statistical_analysis_thread, range(iterations)),
                                total=iterations):
                 results.append(result)
@@ -514,11 +588,14 @@ def _statistical_analysis(cluster_combinations,
                           complex_to_protein_ids: dict,
                           separator,
                           real_mean_analysis: pd.DataFrame,
-                          iteration_number) -> pd.DataFrame:
+                          iteration_number,
+                          master_seed: Optional[int] = None) -> np.ndarray:
     """
-    Shuffles meta dataset and calculates the means
+    Shuffles meta dataset and calculates the means (kept for backward compatibility).
     """
-    shuffled_meta = shuffle_meta(meta)
+    seed = int(np.random.SeedSequence().entropy) if master_seed is None else int(master_seed)
+    rng = np.random.default_rng(np.random.SeedSequence([seed, int(iteration_number)]))
+    shuffled_meta = shuffle_meta(meta, rng=rng)
     shuffled_clusters = build_clusters(shuffled_meta,
                                        counts,
                                        complex_to_protein_ids,
@@ -536,7 +613,7 @@ def _statistical_analysis(cluster_combinations,
 
 def shuffled_greater_than_real(shuffled_mean_analysis: pd.DataFrame,
                                real_mean_analysis: pd.DataFrame):
-    return np.packbits(shuffled_mean_analysis.values > real_mean_analysis.values, axis=None)
+    return np.packbits(shuffled_mean_analysis.values >= real_mean_analysis.values, axis=None)
 
 
 def build_percent_result(real_mean_analysis: pd.DataFrame, real_percents_analysis: pd.DataFrame,
@@ -604,19 +681,34 @@ def build_percent_result(real_mean_analysis: pd.DataFrame, real_percents_analysi
         A DataFrame with interactions as rows and cluster combinations as columns.
     """
     core_logger.info('Building Pvalues result')
-    percent_result = np.zeros(real_mean_analysis.shape)
+    percent_result = np.zeros(real_mean_analysis.shape, dtype=np.float64)
     result_size = percent_result.size
     result_shape = percent_result.shape
 
     for statistical_mean in statistical_mean_analysis:
         percent_result += np.unpackbits(statistical_mean, axis=None)[:result_size].reshape(result_shape)
-    percent_result /= len(statistical_mean_analysis)
+    percent_result = (percent_result + 1.0) / (len(statistical_mean_analysis) + 1.0)
 
-    mask = (real_mean_analysis.values == 0) | (real_percents_analysis == 0)
+    mask = (real_mean_analysis.values == 0) | (real_percents_analysis.values == 0)
 
-    percent_result[mask] = 1
+    percent_result[mask] = 1.0
 
     return pd.DataFrame(percent_result, index=base_result.index, columns=base_result.columns)
+
+
+def build_fdr_result(pvalues_df: pd.DataFrame,
+                     real_mean_analysis: pd.DataFrame,
+                     real_percents_analysis: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compute Benjamini-Hochberg FDR-adjusted q-values across all tested expressed
+    interaction x cell-type pairs; untested/unexpressed entries are set to 1.0.
+    """
+    core_logger.info('Building BH-FDR qvalues result')
+    tested_mask = (real_mean_analysis.values > 0) & (real_percents_analysis.values > 0)
+    qvalues = np.ones(pvalues_df.shape, dtype=np.float64)
+    if tested_mask.any():
+        qvalues[tested_mask] = _benjamini_hochberg(pvalues_df.values[tested_mask])
+    return pd.DataFrame(qvalues, index=pvalues_df.index, columns=pvalues_df.columns)
 
 
 def interacting_pair_build(interactions: pd.DataFrame) -> pd.Series:
@@ -659,22 +751,17 @@ def build_significant_means(real_mean_analysis: pd.DataFrame,
 def filter_interactions_by_counts(interactions: pd.DataFrame,
                                   counts: pd.DataFrame,
                                   complex_composition: pd.DataFrame) -> pd.DataFrame:
-    multidatas = list(counts.index)
+    multidatas = set(counts.index)
 
     if not complex_composition.empty:
-        multidatas += complex_composition['complex_multidata_id'].to_list() + complex_composition[
-            'protein_multidata_id'].to_list()
+        multidatas.update(complex_composition['complex_multidata_id'].to_list())
+        multidatas.update(complex_composition['protein_multidata_id'].to_list())
 
-    multidatas = list(set(multidatas))
-
-    def filter_interactions(interaction: pd.Series) -> bool:
-        if interaction['multidata_1_id'] in multidatas and interaction['multidata_2_id'] in multidatas:
-            return True
-        return False
-
-    interactions_filtered = interactions[interactions.apply(filter_interactions, axis=1)]
-
-    return interactions_filtered
+    mask = (
+        interactions['multidata_1_id'].isin(multidatas)
+        & interactions['multidata_2_id'].isin(multidatas)
+    )
+    return interactions.loc[mask]
 
 
 def prefilters(interactions: pd.DataFrame,
@@ -725,11 +812,10 @@ def get_involved_complex_from_counts(
         - complex_composition filtered
         - counts filtered
     """
-    proteins_in_complexes = complex_composition['protein_multidata_id'].drop_duplicates().tolist()
+    proteins_in_complexes = set(complex_composition['protein_multidata_id'].drop_duplicates().tolist())
 
     # Remove counts that can't be part of a complex
-    counts_filtered = counts[
-        counts.apply(lambda count: count.name in proteins_in_complexes, axis=1)]
+    counts_filtered = counts.loc[counts.index.isin(proteins_in_complexes)]
 
     # Find complexes with all components defined in counts
     complex_composition_filtered = complex_helper.get_involved_complex_composition_from_protein(counts_filtered,
@@ -738,11 +824,10 @@ def get_involved_complex_from_counts(
     if complex_composition_filtered.empty:
         return complex_composition_filtered, pd.DataFrame(columns=counts.columns)
 
-    available_complex_proteins = complex_composition_filtered['protein_multidata_id'].drop_duplicates().to_list()
+    available_complex_proteins = set(complex_composition_filtered['protein_multidata_id'].drop_duplicates().to_list())
 
     # Remove counts that are not defined in selected complexes
-    counts_filtered = counts_filtered[
-        counts_filtered.apply(lambda count: count.name in available_complex_proteins, axis=1)]
+    counts_filtered = counts_filtered.loc[counts_filtered.index.isin(available_complex_proteins)]
 
     return complex_composition_filtered, counts_filtered
 
@@ -782,8 +867,10 @@ def add_multidata_and_means_to_counts(counts: pd.DataFrame, genes: pd.DataFrame,
 
     counts_relations = counts[['id_multidata', 'ensembl', 'gene_name', 'hgnc_symbol']].copy()
 
-    counts.set_index('id_multidata', inplace=True, drop=True)
+    # Assign index explicitly rather than set_index(inplace=True) to avoid Pandas wide-DataFrame column loss (PR #227)
+    multidata_idx = counts['id_multidata'].to_numpy()
     counts = counts[cells_names]
+    counts.index = pd.Index(multidata_idx, name='id_multidata')
     if np.any(counts.dtypes.values != np.dtype('float32')):
         counts = counts.astype(np.float32)
     counts = counts.groupby(counts.index).mean()

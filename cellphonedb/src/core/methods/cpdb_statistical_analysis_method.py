@@ -25,12 +25,14 @@ def call(cpdb_file_path: str = None,
          separator: str = '|',
          debug: bool = False,
          output_suffix: str = None,
-         score_interactions: bool = False
+         score_interactions: bool = False,
+         use_fdr: bool = False
          ) -> dict:
-    """Statistical method for analysis
+    """Statistical method for cell-cell communication analysis.
 
-     This method calculates the mean and percent for the cluster interactions
-     and for each gene interaction. No shuffling nor DEGs are involved.
+    Estimates cell-type specificity of ligand-receptor interactions by randomly
+    permuting cell-type labels across cells (default 1,000 iterations) to compute
+    finite-sample empirical p-values and Benjamini-Hochberg FDR q-values.
 
      Parameters
      ----------
@@ -120,7 +122,8 @@ def call(cpdb_file_path: str = None,
     # Subsample counts data, if required
     if subsampling:
         ss = subsampler.Subsampler(log=subsampling_log, num_pc=subsampling_num_pc,
-                                   num_cells=subsampling_num_cells, verbose=False, debug_seed=None)
+                                   num_cells=subsampling_num_cells, verbose=True,
+                                   debug_seed=debug_seed if debug_seed >= 0 else None)
         counts = ss.subsample(counts)
 
     analysis_result = cpdb_statistical_analysis_complex_method.call(meta.copy(),
@@ -142,7 +145,8 @@ def call(cpdb_file_path: str = None,
                                                                     debug_seed,
                                                                     result_precision,
                                                                     debug,
-                                                                    output_path
+                                                                    output_path,
+                                                                    use_fdr=use_fdr
                                                                     )
 
     significant_means = analysis_result['significant_means']
@@ -152,10 +156,11 @@ def call(cpdb_file_path: str = None,
     means_result = analysis_result['means']
 
     if score_interactions:
-        # Make sure all cell types are strings
-        meta['cell_type'] = meta['cell_type'].apply(str)
+        # Align meta with counts4scoring and ensure cell types are strings
+        meta_scoring = meta.loc[counts4scoring.columns].copy()
+        meta_scoring['cell_type'] = meta_scoring['cell_type'].apply(str)
         interaction_scores = scoring_utils.score_interactions_based_on_participant_expressions_product(
-            cpdb_file_path, counts4scoring, means_result.copy(), separator, meta, threshold, "cell_type", threads)
+            cpdb_file_path, counts4scoring, means_result.copy(), separator, meta_scoring, threshold, "cell_type", threads)
         analysis_result['interaction_scores'] = interaction_scores
 
     file_utils.save_dfs_as_tsv(output_path, output_suffix, "statistical_analysis", analysis_result)

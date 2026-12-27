@@ -1,15 +1,12 @@
 import numpy as np
 import pandas as pd
 from fbpca import pca
-import warnings
 from geosketch import gs
 from cellphonedb.src.core.core_logger import core_logger
 
-warnings.simplefilter("ignore", FutureWarning)
-
 
 class Subsampler(object):
-    def __init__(self, log: bool, num_pc: int = 100, num_cells: int = None, verbose: bool = None, debug_seed: int = None):
+    def __init__(self, log: bool, num_pc: int = 100, num_cells: int = None, verbose: bool = True, debug_seed: int = None):
         """
         Parameters
         ----------
@@ -21,15 +18,16 @@ class Subsampler(object):
         num_cells: int
             Number of samples to obtain from counts
         verbose: bool
-        debug_seed: bool
-            Set to True to obtain the same sub-sampling across different runs
+        debug_seed: int, optional
+            Non-negative integer seed to obtain reproducible sub-sampling across runs
         """
-
         self.verbose = verbose
         self.log = log
         self.num_pc = num_pc
         self.num_cells = num_cells
-        np.random.seed(debug_seed)
+        self.debug_seed = debug_seed
+        if debug_seed is not None and debug_seed >= 0:
+            np.random.seed(debug_seed)
 
     def subsample(self, counts: pd.DataFrame) -> pd.DataFrame:
         """
@@ -41,7 +39,6 @@ class Subsampler(object):
         -------
         pd.DataFrame
             Sub-sampled counts using the parameters passed in __init__ method
-
         """
         input_cells = counts.shape[1]
 
@@ -58,14 +55,15 @@ class Subsampler(object):
             pca_input = counts_t
 
         try:
-            u, s, vt = pca(pca_input.values, k=self.num_pc)
-            x_dimred = u[:, :self.num_pc] * s[:self.num_pc]
+            k = min(self.num_pc, pca_input.shape[0] - 1, pca_input.shape[1] - 1)
+            if k < 1:
+                raise ValueError(f"Cannot compute PCA on shape {pca_input.shape}")
+            u, s, vt = pca(pca_input.values, k=k)
+            x_dimred = u[:, :k] * s[:k]
             sketch_index = gs(x_dimred, self.num_cells, replace=False)
             x_matrix = counts_t.iloc[sketch_index]
         except Exception as e:
-            core_logger.warning('Subsampling failed: ignored.')
-            if self.verbose:
-                core_logger.warning(str(e))
+            core_logger.warning('Subsampling failed (returning full counts): {}'.format(e))
             return counts
 
         core_logger.info('Done subsampling {} to {}'.format(input_cells, self.num_cells))
