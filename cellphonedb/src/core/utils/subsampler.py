@@ -1,8 +1,6 @@
 import numpy as np
 import pandas as pd
-from fbpca import pca
 import warnings
-from geosketch import gs
 from cellphonedb.src.core.core_logger import core_logger
 
 warnings.simplefilter("ignore", FutureWarning)
@@ -58,6 +56,8 @@ class Subsampler(object):
             pca_input = counts_t
 
         try:
+            from fbpca import pca
+            from geosketch import gs
             u, s, vt = pca(pca_input.values, k=self.num_pc)
             x_dimred = u[:, :self.num_pc] * s[:self.num_pc]
             sketch_index = gs(x_dimred, self.num_cells, replace=False)
