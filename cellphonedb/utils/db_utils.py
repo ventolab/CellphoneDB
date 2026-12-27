@@ -151,9 +151,14 @@ def get_interactions_genes_complex(cpdb_file_path) -> \
     # Cater for DB version-dependent input files
     receptor2tfs = {}
     if 'receptor_to_transcription_factor' in dbTableDFs:
-        receptor_to_tf_df = dbTableDFs['receptor_to_transcription_factor'][['Receptor', 'TF']]
-        for receptor, tf in receptor_to_tf_df.values:
-            receptor2tfs.update({receptor: receptor2tfs.get(receptor, []) + [tf]})
+        rtf_table = dbTableDFs['receptor_to_transcription_factor']
+        has_effect = 'Effect' in rtf_table.columns
+        cols = ['Receptor', 'TF', 'Effect'] if has_effect else ['Receptor', 'TF']
+        for row in rtf_table[cols].itertuples(index=False, name=None):
+            receptor = str(row[0]).strip()
+            tf = str(row[1]).strip()
+            effect = int(row[2]) if has_effect and pd.notna(row[2]) else 1
+            receptor2tfs.setdefault(receptor, []).append((tf, effect))
 
     return interactions, genes, complex_composition, complex_expanded, gene_synonym2gene_name, receptor2tfs
 
@@ -254,10 +259,18 @@ def collect_receptor_to_tf_mapping(data_dfs: dict) -> pd.DataFrame:
     receptor_to_tf_df = None
     # Cater for DB version-dependent input files
     if data_dfs['transcription_factor_input'] is not None:
-        receptor_to_tf_df = data_dfs['transcription_factor_input'][['receptor_id', 'TF_symbol']].copy()
-        receptor_to_tf_df.columns = ['Receptor', 'TF']
-        # Strip any leading or trailing spaces
-        receptor_to_tf_df.replace(r'\s*(.*?)\s*', r'\1', regex=True, inplace=True)
+        tf_in = data_dfs['transcription_factor_input']
+        if 'Effect' in tf_in.columns:
+            receptor_to_tf_df = tf_in[['receptor_id', 'TF_symbol', 'Effect']].copy()
+            receptor_to_tf_df.columns = ['Receptor', 'TF', 'Effect']
+            receptor_to_tf_df['Effect'] = pd.to_numeric(receptor_to_tf_df['Effect'], errors='coerce').fillna(1).astype(int)
+        else:
+            receptor_to_tf_df = tf_in[['receptor_id', 'TF_symbol']].copy()
+            receptor_to_tf_df.columns = ['Receptor', 'TF']
+            receptor_to_tf_df['Effect'] = 1
+        # Strip any leading or trailing spaces on string identifier columns
+        receptor_to_tf_df['Receptor'] = receptor_to_tf_df['Receptor'].astype(str).str.strip()
+        receptor_to_tf_df['TF'] = receptor_to_tf_df['TF'].astype(str).str.strip()
     return receptor_to_tf_df
 
 
