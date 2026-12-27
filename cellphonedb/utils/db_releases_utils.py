@@ -37,12 +37,10 @@ def get_remote_database_versions_html(include_file_browsing: bool = False, min_v
                         html += "<th {}>{}</th>".format(css_style, 'Select file to browse')
                     html += "</tr>"
                     first_row = False
-                if min_version:
-                    # Skip unless rel_version >= min_version
-                    rel_tag = rel['tag_name']
-                    rel_version = float('.'.join(rel_tag.replace('v', '').split(".")[0:2]))
-                    if rel_version < min_version:
-                        continue
+                rel_tag = rel['tag_name']
+                rel_version = float('.'.join(rel_tag.replace('v', '').split(".")[0:2]))
+                if min_version is not None and rel_version < min_version:
+                    continue
                 html += get_release_info(rel, rel_version, css_style, include_file_browsing)
                 html += "</tr>"
             html += "</table>"

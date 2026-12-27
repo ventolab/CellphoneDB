@@ -367,22 +367,33 @@ def create_db(target_dir) -> None:
     multidata_db_df = pd.concat([multidata_db_df, complex_aux_df], ignore_index=True, verify_integrity=True)
     dbg(multidata_db_df.shape, multidata_db_df.index, multidata_db_df.columns)
 
-    # First collect total_protein counts for each complex in complex_db_df
-    total_protein_cnt_list = np.apply_along_axis(
-        lambda s: sum(isinstance(x, str) for x in s), 1, complex_db_df[protein_column_names].values).tolist()
+    # First collect total_protein counts for each complex in complex_db_df (handles all-NaN uniprot_N columns, PR #232)
+    total_protein_cnt_list = [
+        sum(isinstance(x, str) and x.strip() != '' for x in row)
+        for row in complex_db_df[protein_column_names].itertuples(index=False, name=None)
+    ]
     complex_db_df.insert(len(complex_db_df.columns), 'total_protein', total_protein_cnt_list, True)
     dbg(complex_db_df.info)
     # Next collect all complex_composition data into cc_list
+    prot_name_to_md_id = dict(
+        zip(
+            multidata_db_df.loc[~multidata_db_df['is_complex'], 'name'],
+            multidata_db_df.loc[~multidata_db_df['is_complex'], 'id_multidata'],
+        )
+    )
     cc_list = []
     pos = len(protein_column_names)
     for r in complex_db_df[protein_column_names + ['complex_multidata_id', 'total_protein']].values.tolist():
-        for acc in filter(lambda x: isinstance(x, str), r):
-            protein_multidata_id = \
-                multidata_db_df.loc[(~multidata_db_df['is_complex']) &
-                                    (multidata_db_df['name'] == acc), ['id_multidata']].iat[0, 0]
-            complex_multidata_id = r[pos]
-            total_protein = r[pos+1]
-            cc_list.append([complex_multidata_id, protein_multidata_id, total_protein])
+        complex_multidata_id = r[pos]
+        total_protein = r[pos + 1]
+        for acc in r[:pos]:
+            if isinstance(acc, str) and acc.strip() != '':
+                acc_clean = acc.strip()
+                if acc_clean not in prot_name_to_md_id:
+                    raise DatabaseCreationException(
+                        f"Protein '{acc_clean}' referenced in complex_input.csv was not found in protein_input.csv"
+                    )
+                cc_list.append([complex_multidata_id, prot_name_to_md_id[acc_clean], total_protein])
 
     complex_composition_df = pd.DataFrame(cc_list, columns=['complex_multidata_id', 'protein_multidata_id', 'total_protein'])
     complex_composition_df.insert(0, 'id_complex_composition', list(range(len(cc_list))), False)
@@ -450,12 +461,12 @@ def download_released_files(target_dir, cpdb_version, regex):
         if re.search(regex, fpath):
             fname = fpath.split("/")[-1]
             if fname:
-                if re.search("sources", fpath):
-                    target_dir = os.path.join(target_dir, "sources")
-                pathlib.Path(target_dir).mkdir(parents=True, exist_ok=True)
-                with open(os.path.join(target_dir, fname), 'wb') as f:
+                # Use a local destination variable so target_dir is never mutated across iterations
+                dest_dir = os.path.join(target_dir, "sources") if re.search("sources", fpath) else target_dir
+                pathlib.Path(dest_dir).mkdir(parents=True, exist_ok=True)
+                with open(os.path.join(dest_dir, fname), 'wb') as f:
                     f.write(zipContent.read(fpath))
-                    print("Downloaded {} into {}".format(fname, target_dir))
+                    print("Downloaded {} into {}".format(fname, dest_dir))
 
 
 def get_dfs(gene_input=None, protein_input=None, complex_input=None, interaction_input=None,

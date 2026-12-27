@@ -30,23 +30,25 @@ version = "5.0.1"
 exclude = ["example_data*"] 
 
 [tool.poetry.dependencies]
-python = "^3.8"
+python = ">=3.9,<3.14"
 black = {version = ">=22.3", optional = true}
 isort = {version = ">=5.7", optional = true}
+pytest = {version = ">=7.2.0", optional = true}
+scanpy = {version = ">=1.9.1", optional = true}
+ktplotspy = {version = ">=0.1.4", optional = true}
 pandas = ">=1.5.0"
-scanpy = ">=1.9.1"
 numpy = ">=1.21.6"
-numpy-groupies = ">=0.9.15"
+scipy = ">=1.9.0"
 requests = ">=2.25.0"
 scikit-learn = ">=1.2.2"
 geosketch = ">=1.2"
+fbpca = ">=1.0"
 anndata = ">=0.8"
-ktplotspy = ">=0.1.4"
 tqdm = ">=4.3,<5.0"
-pytest = ">=7.2.0"
 
 [tool.poetry.extras]
-dev = ["black", "isort"]
+dev = ["black", "isort", "pytest"]
+viz = ["scanpy", "ktplotspy"]
 
 [build-system]
 requires = [

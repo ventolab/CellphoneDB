@@ -1,14 +1,18 @@
 import os
+import gzip
 from datetime import datetime
 import pickle
-from typing import TextIO, Optional, Tuple
+from typing import TextIO, Optional, Tuple, Set
 import csv
 import scipy.io
+from scipy import sparse
 import io
 import zipfile
+import numpy as np
 from anndata import read_h5ad, AnnData
 import pandas as pd
 
+from cellphonedb.src.core.core_logger import core_logger
 from cellphonedb.src.exceptions.NotADataFrameException import NotADataFrameException
 from cellphonedb.src.exceptions.ReadFileException import ReadFileException
 from cellphonedb.src.exceptions.ReadFromPickleException import ReadFromPickleException
@@ -18,14 +22,15 @@ DEBUG = False
 
 
 def read_data_table_from_file(file: str, index_column_first: bool = False, separator: str = '',
-                              dtype=None, na_values=None, compression=None, optional=False) -> pd.DataFrame:
+                              dtype=None, na_values=None, compression=None, optional: bool = False,
+                              allowed_genes: Optional[Set[str]] = None) -> pd.DataFrame:
     if os.path.isdir(file):
-        return _read_mtx(file)
+        return _read_mtx(file, allowed_genes=allowed_genes)
 
     filename, file_extension = os.path.splitext(file)
 
     if file_extension == '.h5ad':
-        return _read_h5ad(file)
+        return _read_h5ad(file, allowed_genes=allowed_genes)
     if file_extension == '.h5':
         return _read_h5(file)
     if file_extension == '.pickle':
@@ -75,26 +80,75 @@ def write_to_file(df: pd.DataFrame, filename: str, output_path: str,
     df.to_csv('{}/{}'.format(output_path, filename), sep=separator, index=index, index_label=index_label)
 
 
-def _read_mtx(path: str) -> pd.DataFrame:
+def _open_maybe_gzip(path: str):
+    if path.endswith('.gz'):
+        return gzip.open(path, 'rt', encoding='utf-8')
+    return open(path, 'r', encoding='utf-8')
 
-    mtx_path = os.path.join(path, 'matrix.mtx')
-    bc_path = os.path.join(path, 'barcodes.tsv')
-    feature_path = os.path.join(path, 'features.tsv')
 
-    df = pd.DataFrame(scipy.io.mmread(mtx_path).toarray())
-    with open(bc_path) as bc_file:
-        df.columns = [bc[0].strip() for bc in list(csv.reader(bc_file, delimiter="\t"))]
-    with open(feature_path) as feature_file:
-        df.index = [feat[0].strip() for feat in list(csv.reader(feature_file, delimiter="\t"))]
+def _resolve_10x_file(directory: str, candidates: Tuple[str, ...]) -> str:
+    for name in candidates:
+        p = os.path.join(directory, name)
+        if os.path.exists(p):
+            return p
+    raise ReadFileException(os.path.join(directory, candidates[0]))
+
+
+def _read_mtx(path: str, allowed_genes: Optional[Set[str]] = None) -> pd.DataFrame:
+    mtx_path = _resolve_10x_file(path, ('matrix.mtx', 'matrix.mtx.gz'))
+    bc_path = _resolve_10x_file(path, ('barcodes.tsv', 'barcodes.tsv.gz'))
+    feature_path = _resolve_10x_file(path, ('features.tsv', 'features.tsv.gz', 'genes.tsv', 'genes.tsv.gz'))
+
+    with _open_maybe_gzip(bc_path) as bc_file:
+        barcodes = [bc[0].strip() for bc in csv.reader(bc_file, delimiter="\t") if bc]
+    with _open_maybe_gzip(feature_path) as feature_file:
+        features = [feat[0].strip() for feat in csv.reader(feature_file, delimiter="\t") if feat]
+
+    mat = scipy.io.mmread(mtx_path)
+    if sparse.issparse(mat):
+        mat = mat.tocsr()
+    if allowed_genes is not None:
+        keep_idx = np.asarray([i for i, f in enumerate(features) if f in allowed_genes], dtype=np.int64)
+        mat = mat[keep_idx, :]
+        features = [features[i] for i in keep_idx]
+
+    arr = mat.toarray().astype(np.float32, copy=False) if sparse.issparse(mat) else np.asarray(mat, dtype=np.float32)
+    df = pd.DataFrame(arr, index=features, columns=barcodes)
     df.index.name = 'Gene'
-
     return df
 
 
-def _read_h5ad(path: str) -> pd.DataFrame:
+def _anndata_to_filtered_df(adata: AnnData, allowed_genes: Optional[Set[str]] = None) -> pd.DataFrame:
+    """Slice AnnData to CellphoneDB genes while sparse before materializing a float32 DataFrame."""
+    var_names = adata.var_names
+    if allowed_genes is not None:
+        mask = np.asarray(var_names.isin(allowed_genes), dtype=bool)
+        if not np.any(mask):
+            return pd.DataFrame(index=pd.Index([], name='Gene'), columns=adata.obs_names, dtype=np.float32)
+        sub = adata[:, mask]
+        if getattr(sub, 'isbacked', False):
+            sub = sub.to_memory()
+    else:
+        sub = adata.to_memory() if getattr(adata, 'isbacked', False) else adata
+
+    X = sub.X
+    if sparse.issparse(X):
+        arr = X.T.toarray().astype(np.float32, copy=False)
+    else:
+        arr = np.asarray(X, dtype=np.float32).T
+    return pd.DataFrame(arr, index=sub.var_names.copy(), columns=sub.obs_names.copy())
+
+
+def _read_h5ad(path: str, allowed_genes: Optional[Set[str]] = None) -> pd.DataFrame:
+    if allowed_genes is not None:
+        adata = read_h5ad(path, backed='r')
+        try:
+            return _anndata_to_filtered_df(adata, allowed_genes=allowed_genes)
+        finally:
+            if getattr(adata, 'file', None) is not None:
+                adata.file.close()
     adata = read_h5ad(path)
-    df = adata.to_df().T
-    return df
+    return _anndata_to_filtered_df(adata, allowed_genes=None)
 
 
 def _read_h5(path: str) -> pd.DataFrame:
@@ -386,19 +440,40 @@ def is_anndata_type(obj):
     return type(obj).__name__ == "AnnData"
 
 
-def read_counts(obj) -> (pd.DataFrame, str):
+def read_counts(obj, allowed_genes: Optional[Set[str]] = None) -> Tuple[pd.DataFrame, str]:
     """ Read counts df from obj - obj can be AnnData or a path to a file (various formats allowed) that contains counts """
     if is_anndata_type(obj):
-        counts = obj.to_df().T
+        counts = _anndata_to_filtered_df(obj, allowed_genes=allowed_genes)
         counts_label = "counts from AnnData object"
     else:
-        counts = read_data_table_from_file(obj, index_column_first=True)
+        counts = read_data_table_from_file(obj, index_column_first=True, allowed_genes=allowed_genes)
         counts_label = obj
     return counts, counts_label
 
 
+def _log_counts_diagnostics(counts: pd.DataFrame, allowed_genes: Optional[Set[str]] = None) -> None:
+    if allowed_genes is not None:
+        n_matched = len(set(counts.index).intersection(allowed_genes))
+        core_logger.info(f"Matched {n_matched} / {len(allowed_genes)} CellphoneDB gene identifiers in counts.")
+    if counts.empty:
+        return
+    vals = counts.values
+    min_val = float(np.nanmin(vals))
+    max_val = float(np.nanmax(vals))
+    if min_val < 0:
+        core_logger.warning(
+            f"Counts matrix contains negative values (min={min_val:.3f}). "
+            "CellphoneDB expects non-negative normalized expression (e.g. log1p-CP10K), not z-scored data."
+        )
+    elif max_val > 50 and np.allclose(vals, np.round(vals)):
+        core_logger.warning(
+            f"Counts matrix appears to contain raw integer UMI counts (max={max_val:.0f}). "
+            "Consider library-size normalizing (e.g. CP10K / log1p) before running CellphoneDB."
+        )
+
+
 def get_user_files(counts=None, meta_fp=None, microenvs_fp=None, degs_fp=None, active_tfs_fp=None,
-                   gene_synonym2gene_name=None, counts_data=None) \
+                   gene_synonym2gene_name=None, counts_data=None, allowed_genes: Optional[Set[str]] = None) \
         -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
     """
 
@@ -429,9 +504,10 @@ def get_user_files(counts=None, meta_fp=None, microenvs_fp=None, degs_fp=None, a
 
     """
     loaded_user_files = []
-    # Read user files
+    # Read user files (filtering to CellphoneDB genes while sparse when supported)
     print("Reading user files...", flush=True)
-    counts, counts_label = read_counts(counts)
+    counts, counts_label = read_counts(counts, allowed_genes=allowed_genes)
+    _log_counts_diagnostics(counts, allowed_genes=allowed_genes)
 
     # N.B. The functionality below has been switched off for the time being, on Kevin's request
     # In counts df, replace any gene synonyms not in gene_input.csv to gene names that are in gene_input.

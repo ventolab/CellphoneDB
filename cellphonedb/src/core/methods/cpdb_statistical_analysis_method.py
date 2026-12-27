@@ -101,11 +101,13 @@ def call(cpdb_file_path: str = None,
     interactions, genes, complex_composition, complex_expanded, gene_synonym2gene_name, receptor2tfs = \
         db_utils.get_interactions_genes_complex(cpdb_file_path)
 
-    # Load user files into memory
+    # Load user files into memory (filter sparse AnnData/MTX to CellphoneDB genes before densifying)
+    allowed_genes = set(genes[counts_data].dropna().astype(str)) if counts_data in genes.columns else None
     counts, meta, microenvs, degs, active_tf2cell_types = file_utils.get_user_files(
         counts=counts_file_path, meta_fp=meta_file_path, microenvs_fp=microenvs_file_path,
         active_tfs_fp=active_tfs_file_path,
-        gene_synonym2gene_name=gene_synonym2gene_name, counts_data=counts_data)
+        gene_synonym2gene_name=gene_synonym2gene_name, counts_data=counts_data,
+        allowed_genes=allowed_genes)
 
     # add multidata id and means to counts
     counts, counts_relations = cpdb_statistical_analysis_helper.add_multidata_and_means_to_counts(
