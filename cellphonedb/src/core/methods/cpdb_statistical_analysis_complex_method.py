@@ -27,6 +27,7 @@ def call(meta: pd.DataFrame,
          result_precision: int = 3,
          debug: bool = False,
          output_path: str = '',
+         use_fdr: bool = False,
          ) -> dict:
     analysis_result = {}
     core_logger.info(
@@ -37,7 +38,6 @@ def call(meta: pd.DataFrame,
                                                                                   threads,
                                                                                   result_precision))
     if debug_seed >= 0:
-        np.random.seed(debug_seed)
         core_logger.warning('Debug random seed enabled. Set to {}'.format(debug_seed))
 
     # get reduced interactions (drop duplicates)
@@ -90,7 +90,8 @@ def call(meta: pd.DataFrame,
                                                                                    complex_to_protein_row_ids,
                                                                                    real_mean_analysis,
                                                                                    threads,
-                                                                                   separator)
+                                                                                   separator,
+                                                                                   debug_seed=debug_seed)
 
     result_percent = cpdb_statistical_analysis_helper.build_percent_result(real_mean_analysis,
                                                                            real_percents_analysis,
@@ -99,6 +100,10 @@ def call(meta: pd.DataFrame,
                                                                            cluster_combinations,
                                                                            base_result,
                                                                            separator)
+
+    result_qvalues = cpdb_statistical_analysis_helper.build_fdr_result(result_percent,
+                                                                       real_mean_analysis,
+                                                                       real_percents_analysis)
 
     if debug:
         with open(f"{output_path}/debug_intermediate.pkl", "wb") as fh:
@@ -124,6 +129,7 @@ def call(meta: pd.DataFrame,
         counts_relations,
         real_mean_analysis,
         result_percent,
+        result_qvalues,
         clusters['means'],
         clusters['percents'],
         complex_composition_filtered,
@@ -134,7 +140,8 @@ def call(meta: pd.DataFrame,
         counts_data,
         separator,
         active_tf2cell_types,
-        receptor2tfs
+        receptor2tfs,
+        use_fdr=use_fdr
     )
     return analysis_result
 
@@ -144,6 +151,7 @@ def build_results(interactions: pd.DataFrame,
                   counts_relations: pd.DataFrame,
                   real_mean_analysis: pd.DataFrame,
                   result_percent: pd.DataFrame,
+                  result_qvalues: pd.DataFrame,
                   clusters_means: pd.DataFrame,
                   clusters_percents: pd.DataFrame,
                   complex_compositions: pd.DataFrame,
@@ -154,7 +162,8 @@ def build_results(interactions: pd.DataFrame,
                   counts_data: str,
                   separator: str,
                   active_tf2cell_types: dict,
-                  receptor2tfs: dict
+                  receptor2tfs: dict,
+                  use_fdr: bool = False
                   ) -> dict:
     """
     Sets the results data structure from method generated data. Results documents are defined by specs.
@@ -186,8 +195,9 @@ def build_results(interactions: pd.DataFrame,
     interactions['partner_b'] = interactions.apply(lambda interaction: simple_complex_indicator(interaction, '_2'),
                                                    axis=1)
 
+    sig_filter_matrix = result_qvalues if use_fdr else result_percent
     significant_mean_rank, significant_means = cpdb_statistical_analysis_helper.build_significant_means(
-        real_mean_analysis, result_percent, pvalue)
+        real_mean_analysis, sig_filter_matrix, pvalue)
     significant_means = significant_means.round(result_precision)
 
     gene_columns = ['{}_{}'.format('gene_name', suffix) for suffix in ('1', '2')]
@@ -227,6 +237,7 @@ def build_results(interactions: pd.DataFrame,
 
     # Document 1
     pvalues_result = pd.concat([interactions_data_result, result_percent], axis=1, join='inner', sort=False)
+    qvalues_result = pd.concat([interactions_data_result, result_qvalues], axis=1, join='inner', sort=False)
 
     # Document 2
     means_result = pd.concat([interactions_data_result, real_mean_analysis], axis=1, join='inner', sort=False)
@@ -251,6 +262,7 @@ def build_results(interactions: pd.DataFrame,
                        'deconvoluted_percents': deconvoluted_percents,
                        'means': means_result,
                        'pvalues': pvalues_result,
+                       'qvalues': qvalues_result,
                        'significant_means': significant_means_result,
                        'CellSign_active_interactions': active_interactions,
                        'CellSign_active_interactions_deconvoluted': active_interactions_deconvoluted}
