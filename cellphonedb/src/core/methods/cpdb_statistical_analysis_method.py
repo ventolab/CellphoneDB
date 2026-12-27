@@ -152,10 +152,12 @@ def call(cpdb_file_path: str = None,
     means_result = analysis_result['means']
 
     if score_interactions:
-        # Make sure all cell types are strings
-        meta['cell_type'] = meta['cell_type'].apply(str)
+        # Align meta with counts4scoring and ensure all cell types are strings
+        meta_scoring = meta.loc[counts4scoring.columns].copy()
+        meta_scoring['cell_type'] = meta_scoring['cell_type'].apply(str)
         interaction_scores = scoring_utils.score_interactions_based_on_participant_expressions_product(
-            cpdb_file_path, counts4scoring, means_result.copy(), separator, meta, threshold, "cell_type", threads)
+            cpdb_file_path, counts4scoring, means_result.copy(), separator, meta_scoring, threshold, "cell_type", threads,
+            preloaded_db=(interactions, genes, complex_composition, complex_expanded))
         analysis_result['interaction_scores'] = interaction_scores
 
     file_utils.save_dfs_as_tsv(output_path, output_suffix, "statistical_analysis", analysis_result)
