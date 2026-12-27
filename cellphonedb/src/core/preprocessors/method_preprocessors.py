@@ -39,13 +39,11 @@ def meta_preprocessor(meta_raw: pd.DataFrame) -> pd.DataFrame:
                 meta.index.name = 'cell'
                 return meta
 
-        num_unique_vals_in_first_col = len(list(set(meta_raw.iloc[:, 0].values)))
-        num_unique_vals_in_second_col = len(list(set(meta_raw.iloc[:, 1].values)))
-        if num_unique_vals_in_first_col > num_unique_vals_in_second_col:
-            meta = pd.DataFrame(data={'cell_type': meta_raw.iloc[:, 1]})
-            meta.set_index(meta_raw.iloc[:, 0], inplace=True)
+        num_unique_vals_in_first_col = meta_raw.iloc[:, 0].nunique(dropna=False)
+        num_unique_vals_in_second_col = meta_raw.iloc[:, 1].nunique(dropna=False)
+        if num_unique_vals_in_first_col == len(meta_raw) and num_unique_vals_in_first_col >= num_unique_vals_in_second_col:
+            meta = pd.DataFrame(data={'cell_type': meta_raw.iloc[:, 1].values}, index=meta_raw.iloc[:, 0].astype(str))
             meta.index.name = 'cell'
-            meta.index = meta.index.astype(str)
             return meta
         else:
             raise ProcessMetaException

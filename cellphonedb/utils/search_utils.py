@@ -1,3 +1,4 @@
+import html
 import re
 import time
 from cellphonedb.utils import db_utils
@@ -163,7 +164,7 @@ def search(query_str: str = "",
 def generate_output(multidata_id, genes):
     protein_data_list = genes[['gene_name', 'ensembl']][genes['protein_multidata_id'] == multidata_id].values.tolist()
     if len(protein_data_list) == 0:
-        return None
+        return ['', '']
     # Expect only a single result
     return protein_data_list[0]
 
@@ -284,7 +285,7 @@ def get_html_table(data, complex_name2proteins,
                              "href=\"https://www.ensembl.org/id/{}\">{}</a></td>") \
                         .format(field, field)
                 else:
-                    html += "<td style=\"text-align:left\">{}</td>".format(field)
+                    html += "<td style=\"text-align:left\">{}</td>".format(html.escape(field))
         if first_row:
             html += "</thead><tbody>"
         html += "</tr>"
@@ -302,17 +303,16 @@ def autocomplete_query(genes: pd.DataFrame, interactions: pd.DataFrame, partial_
     by_name_1 = _partial_filter(interactions, 'name_1', partial_element)
     by_name_2 = _partial_filter(interactions, 'name_2', partial_element)
 
-    values = values.append(by_protein_name, ignore_index=True)
-    values = values.append(by_gene_name, ignore_index=True)
-    values = values.append(by_hgnc_symbol, ignore_index=True)
-    values = values.append(by_name_1, ignore_index=True)
-    values = values.append(by_name_2, ignore_index=True)
-    result = pd.DataFrame(data=values, columns=['value']).drop_duplicates()
+    combined = pd.concat(
+        [values, by_protein_name, by_gene_name, by_hgnc_symbol, by_name_1, by_name_2],
+        ignore_index=True,
+    )
+    result = pd.DataFrame(data=combined, columns=['value']).drop_duplicates()
     return result
 
 
 def _partial_filter(input_data, name, partial_element):
-    matching = input_data[input_data[name].str.contains(partial_element, flags=re.IGNORECASE)][name]
+    matching = input_data[input_data[name].astype(str).str.contains(partial_element, flags=re.IGNORECASE, regex=False)][name]
     return matching
 
 
@@ -332,7 +332,7 @@ def collect_celltype_pairs(
         query_cell_types_2: list,
         separator: str) -> list:
     if query_cell_types_1 is None or query_cell_types_2 is None:
-        cols_filter = significant_means.filter(regex="\\{}".format(separator)).columns
+        cols_filter = significant_means.filter(regex=re.escape(separator)).columns
         all_cts = set([])
         for ct_pair in [i.split(separator) for i in cols_filter.tolist()]:
             all_cts |= set(ct_pair)
@@ -407,28 +407,26 @@ def search_analysis_results(
     cell_type_pairs = collect_celltype_pairs(significant_means, query_cell_types_1, query_cell_types_2, separator)
     cols_filter = significant_means.columns[significant_means.columns.isin(cell_type_pairs)]
 
-    # Collect all interactions from query_genes and query_interactions
-    interactions = set([])
+    # Collect all interactions from query_genes, query_interactions, and query_classifications
+    has_entity_filter = bool(query_genes or query_interactions or query_classifications)
+    interactions = set()
     if query_genes:
-        interactions = interactions.union(frozenset(deconvoluted[deconvoluted['gene_name']
-                                                    .isin(query_genes)]['id_cp_interaction'].tolist()))
+        interactions |= set(deconvoluted[deconvoluted['gene_name'].isin(query_genes)]['id_cp_interaction'].tolist())
     if query_interactions:
-        interactions = interactions.union(frozenset(significant_means[significant_means['interacting_pair']
-                                                    .isin(query_interactions)]['id_cp_interaction'].tolist()))
+        interactions |= set(significant_means[significant_means['interacting_pair'].isin(query_interactions)]['id_cp_interaction'].tolist())
     if query_classifications:
-        interactions = interactions.union(frozenset(significant_means[significant_means['classification']
-                                                    .isin(query_classifications)]['id_cp_interaction'].tolist()))
+        class_ids = set(significant_means[significant_means['classification'].isin(query_classifications)]['id_cp_interaction'].tolist())
+        # Intersect classification filter with gene/interaction filters when both are specified
+        interactions = (interactions & class_ids) if (query_genes or query_interactions) else class_ids
+    if not has_entity_filter:
+        # Match docstring: when no entity filters are provided, start from all relevant interactions
+        interactions = set(significant_means['id_cp_interaction'].tolist())
     # If minimum_score was provided, filter interactions to those with at least minimum_score across the selected cell types
     if query_minimum_score is not None and interaction_scores is not None:
-        # Filter out interactions which are below query_minimum_score in any cell_type_pair/column in cols_filter
-        interactions_filtered_by_minimum_score = interaction_scores[
-            interaction_scores[cols_filter].max(axis=1) >= query_minimum_score
-        ]['id_cp_interaction'].tolist()
-        if query_genes or query_interactions or query_classifications:
-            interactions = interactions.intersection(interactions_filtered_by_minimum_score)
-        else:
-            # Filter all interactions by query_minimum_score
-            interactions = set(interactions_filtered_by_minimum_score)
+        interactions_filtered_by_minimum_score = set(
+            interaction_scores[interaction_scores[cols_filter].max(axis=1) >= query_minimum_score]['id_cp_interaction'].tolist()
+        )
+        interactions &= interactions_filtered_by_minimum_score
     result_df = significant_means[significant_means['id_cp_interaction'].isin(interactions)]
 
     # Filter out cell_type_pairs/columns in cols_filter for which no interaction in interactions set is significant

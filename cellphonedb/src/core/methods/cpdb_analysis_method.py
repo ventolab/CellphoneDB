@@ -84,10 +84,12 @@ def call(
     interactions, genes, complex_compositions, complexes, gene_synonym2gene_name, receptor2tfs = \
         db_utils.get_interactions_genes_complex(cpdb_file_path)
 
-    # Load user files into memory
+    # Load user files into memory (filter sparse AnnData/MTX to CellphoneDB genes before densifying)
+    allowed_genes = set(genes[counts_data].dropna().astype(str)) if counts_data in genes.columns else None
     counts, meta, microenvs, degs, _ = file_utils.get_user_files(
         counts=counts_file_path, meta_fp=meta_file_path, microenvs_fp=microenvs_file_path,
-        gene_synonym2gene_name=gene_synonym2gene_name, counts_data=counts_data)
+        gene_synonym2gene_name=gene_synonym2gene_name, counts_data=counts_data,
+        allowed_genes=allowed_genes)
 
     # get reduced interactions (drop duplicates)
     interactions_reduced = interactions[['multidata_1_id', 'multidata_2_id']].drop_duplicates()
@@ -296,81 +298,3 @@ def build_results(interactions: pd.DataFrame,
         counts_data)
 
     return means_result, significant_means_result, deconvoluted_result, deconvoluted_percents
-
-
-def deconvoluted_complex_result_build(clusters_means: dict, interactions: pd.DataFrame,
-                                      complex_compositions: pd.DataFrame, counts: pd.DataFrame,
-                                      genes: pd.DataFrame, counts_data: str) -> pd.DataFrame:
-    genes_counts = list(counts.index)
-    genes_filtered = genes[genes[counts_data].apply(lambda gene: gene in genes_counts)]
-
-    deconvoluted_complex_result_1 = deconvolute_complex_interaction_component(complex_compositions, genes_filtered,
-                                                                              interactions, '_1', counts_data)
-    deconvoluted_simple_result_1 = deconvolute_interaction_component(interactions, '_1', counts_data)
-
-    deconvoluted_complex_result_2 = deconvolute_complex_interaction_component(complex_compositions, genes_filtered,
-                                                                              interactions, '_2', counts_data)
-    deconvoluted_simple_result_2 = deconvolute_interaction_component(interactions, '_2', counts_data)
-
-    deconvoluted_result = pd.concat([deconvoluted_complex_result_1, deconvoluted_simple_result_1,
-                                     deconvoluted_complex_result_2, deconvoluted_simple_result_2], sort=False)
-
-    deconvoluted_result.set_index('gene', inplace=True)
-
-    cluster_counts = pd.DataFrame(index=deconvoluted_result.index)
-
-    for key, cluster_means in clusters_means.items():
-        cluster_counts[key] = cluster_means
-
-    cluster_counts = cluster_counts.reindex(sorted(cluster_counts.columns), axis=1)
-
-    # Here we sort and filter unwanted columns
-    deconvoluted_columns = ['gene_name', 'name', 'is_complex', 'protein_name', 'complex_name', 'id_cp_interaction']
-
-    deconvoluted_result = deconvoluted_result[deconvoluted_columns]
-    deconvoluted_result.rename({'name': 'uniprot'}, axis=1, inplace=True)
-
-    deconvoluted_result = pd.concat([deconvoluted_result, cluster_counts], axis=1, join='inner', sort=False)
-
-    deconvoluted_result.reset_index(inplace=True)
-    deconvoluted_result.drop(columns='gene', inplace=True)
-    return deconvoluted_result
-
-
-def deconvolute_interaction_component(interactions, suffix, counts_data):
-    interactions = interactions[~interactions['is_complex{}'.format(suffix)]]
-    deconvoluted_result = pd.DataFrame()
-    deconvoluted_result['gene'] = interactions['{}{}'.format(counts_data, suffix)]
-
-    deconvoluted_result[['protein_name', 'gene_name', 'name', 'is_complex', 'id_cp_interaction', 'receptor']] = \
-        interactions[['protein_name{}'.format(suffix), 'gene_name{}'.format(suffix), 'name{}'.format(suffix),
-                      'is_complex{}'.format(suffix), 'id_cp_interaction', 'receptor{}'.format(suffix)]]
-    deconvoluted_result['complex_name'] = np.nan
-
-    return deconvoluted_result
-
-
-def deconvolute_complex_interaction_component(complex_compositions, genes_filtered, interactions, suffix, counts_data):
-    deconvoluted_result = pd.DataFrame()
-    component = pd.DataFrame()
-    component[counts_data] = interactions['{}{}'.format(counts_data, suffix)]
-    component[['protein_name', 'gene_name', 'name', 'is_complex', 'id_cp_interaction', 'id_multidata', 'receptor']] = \
-        interactions[
-            ['protein_name{}'.format(suffix), 'gene_name{}'.format(suffix),
-             'name{}'.format(suffix), 'is_complex{}'.format(suffix), 'id_cp_interaction',
-             'id_multidata{}'.format(suffix), 'receptor{}'.format(suffix)]]
-
-    deconvolution_complex = pd.merge(complex_compositions, component, left_on='complex_multidata_id',
-                                     right_on='id_multidata')
-    deconvolution_complex = pd.merge(deconvolution_complex, genes_filtered, left_on='protein_multidata_id',
-                                     right_on='protein_multidata_id', suffixes=['_complex', '_simple'])
-
-    deconvoluted_result['gene'] = deconvolution_complex['{}_simple'.format(counts_data)]
-
-    deconvoluted_result[
-        ['protein_name', 'gene_name', 'name', 'is_complex', 'id_cp_interaction', 'receptor', 'complex_name']] = \
-        deconvolution_complex[
-            ['protein_name_simple', 'gene_name_simple', 'name_simple',
-             'is_complex_complex', 'id_cp_interaction', 'receptor_simple', 'name_complex']]
-
-    return deconvoluted_result
