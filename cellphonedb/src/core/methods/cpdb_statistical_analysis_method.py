@@ -1,5 +1,9 @@
 from cellphonedb.src.core.exceptions.AllCountsFilteredException import AllCountsFilteredException
-from cellphonedb.src.core.methods import cpdb_statistical_analysis_complex_method, cpdb_statistical_analysis_helper
+from cellphonedb.src.core.methods import (
+    cpdb_statistical_analysis_complex_method,
+    cpdb_statistical_analysis_helper,
+    cpdb_stat_modes_helper,
+)
 from cellphonedb.src.core.exceptions.MissingRequiredArgumentsException import MissingRequiredArgumentsException
 from cellphonedb.utils import db_utils, file_utils, scoring_utils
 from cellphonedb.src.core.utils import subsampler
@@ -25,7 +29,9 @@ def call(cpdb_file_path: str = None,
          separator: str = '|',
          debug: bool = False,
          output_suffix: str = None,
-         score_interactions: bool = False
+         score_interactions: bool = False,
+         stat_mode: str = 'arithmetic',
+         strata_key: str = None
          ) -> dict:
     """Statistical method for analysis
 
@@ -107,6 +113,9 @@ def call(cpdb_file_path: str = None,
         active_tfs_fp=active_tfs_file_path,
         gene_synonym2gene_name=gene_synonym2gene_name, counts_data=counts_data)
 
+    if strata_key is not None:
+        meta = cpdb_stat_modes_helper.attach_strata_column(meta, meta_file_path, strata_key)
+
     # add multidata id and means to counts
     counts, counts_relations = cpdb_statistical_analysis_helper.add_multidata_and_means_to_counts(
         counts, genes, counts_data)
@@ -142,7 +151,9 @@ def call(cpdb_file_path: str = None,
                                                                     debug_seed,
                                                                     result_precision,
                                                                     debug,
-                                                                    output_path
+                                                                    output_path,
+                                                                    stat_mode=stat_mode,
+                                                                    strata_key=strata_key
                                                                     )
 
     significant_means = analysis_result['significant_means']

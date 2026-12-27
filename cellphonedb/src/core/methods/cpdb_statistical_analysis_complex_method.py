@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 import pickle
 from cellphonedb.src.core.core_logger import core_logger
-from cellphonedb.src.core.methods import cpdb_statistical_analysis_helper
+from cellphonedb.src.core.methods import cpdb_statistical_analysis_helper, cpdb_stat_modes_helper
 from cellphonedb.src.core.models.complex import complex_helper
 from cellphonedb.src.core.utils import cellsign
 
@@ -27,6 +27,8 @@ def call(meta: pd.DataFrame,
          result_precision: int = 3,
          debug: bool = False,
          output_path: str = '',
+         stat_mode: str = 'arithmetic',
+         strata_key: str = None,
          ) -> dict:
     analysis_result = {}
     core_logger.info(
@@ -82,23 +84,41 @@ def call(meta: pd.DataFrame,
                                                                                separator)
 
     core_logger.info('Running Statistical Analysis')
-    statistical_mean_analysis = cpdb_statistical_analysis_helper.shuffled_analysis(iterations,
-                                                                                   meta,
-                                                                                   counts_filtered,
-                                                                                   interactions_filtered,
-                                                                                   cluster_combinations,
-                                                                                   complex_to_protein_row_ids,
-                                                                                   real_mean_analysis,
-                                                                                   threads,
-                                                                                   separator)
+    stat_matrix_result = None
+    if stat_mode != 'arithmetic' or strata_key is not None:
+        stat_matrix_result, result_percent = cpdb_stat_modes_helper.run_optin_stat_analysis(
+            iterations=iterations,
+            meta=meta,
+            counts=counts_filtered,
+            interactions=interactions_filtered,
+            cluster_combinations=cluster_combinations,
+            complex_to_protein_row_ids=complex_to_protein_row_ids,
+            real_percents_analysis=real_percents_analysis,
+            base_result=base_result,
+            separator=separator,
+            stat_mode=stat_mode,
+            strata_key=strata_key,
+            debug_seed=debug_seed,
+        )
+        statistical_mean_analysis = None
+    else:
+        statistical_mean_analysis = cpdb_statistical_analysis_helper.shuffled_analysis(iterations,
+                                                                                       meta,
+                                                                                       counts_filtered,
+                                                                                       interactions_filtered,
+                                                                                       cluster_combinations,
+                                                                                       complex_to_protein_row_ids,
+                                                                                       real_mean_analysis,
+                                                                                       threads,
+                                                                                       separator)
 
-    result_percent = cpdb_statistical_analysis_helper.build_percent_result(real_mean_analysis,
-                                                                           real_percents_analysis,
-                                                                           statistical_mean_analysis,
-                                                                           interactions_filtered,
-                                                                           cluster_combinations,
-                                                                           base_result,
-                                                                           separator)
+        result_percent = cpdb_statistical_analysis_helper.build_percent_result(real_mean_analysis,
+                                                                               real_percents_analysis,
+                                                                               statistical_mean_analysis,
+                                                                               interactions_filtered,
+                                                                               cluster_combinations,
+                                                                               base_result,
+                                                                               separator)
 
     if debug:
         with open(f"{output_path}/debug_intermediate.pkl", "wb") as fh:
@@ -136,6 +156,8 @@ def call(meta: pd.DataFrame,
         active_tf2cell_types,
         receptor2tfs
     )
+    if stat_matrix_result is not None:
+        analysis_result['stat_matrix'] = stat_matrix_result
     return analysis_result
 
 
